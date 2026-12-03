@@ -9,28 +9,25 @@ import diffrax as dfx
 import jax
 import jax.numpy as jnp
 import numpy as np
-from scipy.optimize import lsq_linear
 
 from .model import (
+    ModelParams,
     dynamics,
     earnings_tradeoff,
     earnings_tradeoff_prime,
     marginal_power_utility,
 )
-from .solver import CollocationResult
+from .solver import KKT_TOLERANCE, CollocationResult, _jax_scipy_functions
 from .transcription import (
     asset_path_slack,
     collocation_defects,
     decision_bounds,
-    equality_constraints,
-    scaled_negative_objective,
-    training_time_slack,
 )
 
 
 @dataclass(frozen=True)
 class PathDiagnostics:
-    """A compact set of acceptance checks for an optimized lifecycle."""
+    """Acceptance checks for one path. failed_checks maps failures to measured values."""
 
     optimizer_success: bool
     accepted_success: bool
@@ -51,9 +48,47 @@ class PathDiagnostics:
     asset_floor_binding_nodes: int
     normal_regime_order: bool
     regime_sequence: str
+    failed_checks: dict[str, float | bool]
 
-    def as_dict(self) -> dict[str, bool | float | int | str]:
+    def as_dict(self) -> dict[str, object]:
         return asdict(self)
+
+
+def _window_mean(time: np.ndarray, values: np.ndarray, start: float, end: float) -> float:
+    if time[0] > start or time[-1] < end:
+        raise ValueError(f"Missing model years in [{start}, {end})")
+    interior = time[(start < time) & (time < end)]
+    knots = np.concatenate(([start], interior, [end]))
+    mean = float(np.trapezoid(np.interp(knots, time, values), knots) / (end - start))
+    if not np.isfinite(mean):
+        raise ValueError(f"Nonfinite mean in [{start}, {end})")
+    return mean
+
+
+def _market_hours(result: CollocationResult) -> np.ndarray:
+    # At the full-training bound the worker receives no pay. Count all hours
+    # at paid jobs, including their training component.
+    return np.where(result.investment_share >= 1 - 1e-6, 0.0, result.hours)
+
+
+def late_mean_hours(result: CollocationResult) -> float:
+    """Plan 2 held-out market-work share, measured separately."""
+    return _window_mean(result.time, _market_hours(result), 40, 45)
+
+
+def pilot_moments(result: CollocationResult, *, market_work: bool = False) -> dict[str, float]:
+    """Integrate node outputs, optionally counting pure schooling as unpaid."""
+
+    hours = _market_hours(result) if market_work else result.hours
+    earnings = hours * result.wage
+    early = _window_mean(result.time, earnings, 10, 15)
+    late = _window_mean(result.time, earnings, 20, 25)
+    if not (early > 0 and late > 0):
+        raise ValueError("Log earnings growth requires positive mean earnings in both windows")
+    return {
+        "earnings_growth": float(np.log(late) - np.log(early)),
+        "mean_hours": _window_mean(result.time, hours, 20, 40),
+    }
 
 
 def regime_labels(
@@ -108,7 +143,9 @@ def _current_value_costates(result: CollocationResult) -> tuple[np.ndarray, np.n
     source = (
         asset_costate
         * result.hours
-        * np.asarray(earnings_tradeoff(jnp.asarray(result.investment_share)))
+        * np.asarray(
+            earnings_tradeoff(jnp.asarray(result.investment_share), params.training_pay_adjustment)
+        )
     )
     human_capital_costate = np.zeros_like(time)
     for index in range(time.size - 2, -1, -1):
@@ -148,8 +185,14 @@ def _continuous_foc_diagnostics(
     params = result.params
     asset_costate, human_capital_costate = _current_value_costates(result)
     human_capital = result.human_capital
-    tradeoff = np.asarray(earnings_tradeoff(jnp.asarray(result.investment_share)))
-    tradeoff_prime = np.asarray(earnings_tradeoff_prime(jnp.asarray(result.investment_share)))
+    tradeoff = np.asarray(
+        earnings_tradeoff(jnp.asarray(result.investment_share), params.training_pay_adjustment)
+    )
+    tradeoff_prime = np.asarray(
+        earnings_tradeoff_prime(
+            jnp.asarray(result.investment_share), params.training_pay_adjustment
+        )
+    )
 
     consumption_marginal_utility = params.consumption_weight * np.asarray(
         marginal_power_utility(jnp.asarray(result.consumption), params.consumption_power)
@@ -209,51 +252,6 @@ def _projected_kkt_residual(result: CollocationResult) -> float:
 
     params = result.params
     config = result.config
-    decision = jnp.asarray(result.decision)
-
-    def objective(vector: jax.Array) -> jax.Array:
-        return scaled_negative_objective(
-            vector,
-            params,
-            config.intervals,
-            config.scheme,
-        )
-
-    def constraints(vector: jax.Array) -> jax.Array:
-        return equality_constraints(vector, params, config.intervals, config.scheme)
-
-    gradient = np.asarray(jax.grad(objective)(decision))
-    equality_jacobian = np.asarray(jax.jacrev(constraints)(decision))
-    jacobian_parts = [equality_jacobian]
-    active_inequality_count = 0
-
-    inequality_values = np.asarray(training_time_slack(decision, config.intervals))
-    inequality_jacobian = np.asarray(
-        jax.jacrev(lambda vector: training_time_slack(vector, config.intervals))(decision)
-    )
-    active_inequalities = inequality_values <= 1e-6
-    if np.any(active_inequalities):
-        active_jacobian = inequality_jacobian[active_inequalities]
-        jacobian_parts.append(active_jacobian)
-        active_inequality_count += active_jacobian.shape[0]
-
-    path_values = np.asarray(asset_path_slack(decision, params, config.intervals, config.scheme))
-    path_jacobian = np.asarray(
-        jax.jacrev(
-            lambda vector: asset_path_slack(
-                vector,
-                params,
-                config.intervals,
-                config.scheme,
-            )
-        )(decision)
-    )
-    active_path_constraints = path_values <= 1e-6
-    if np.any(active_path_constraints):
-        active_jacobian = path_jacobian[active_path_constraints]
-        jacobian_parts.append(active_jacobian)
-        active_inequality_count += active_jacobian.shape[0]
-    jacobian = np.vstack(jacobian_parts)
     lower, upper = decision_bounds(
         params,
         config.intervals,
@@ -261,62 +259,24 @@ def _projected_kkt_residual(result: CollocationResult) -> float:
         leisure_floor=config.leisure_floor,
         terminal_asset_floor=config.terminal_asset_floor,
     )
-    bound_tolerance = 1e-6
-    at_lower = result.decision <= lower + bound_tolerance
-    at_upper = result.decision >= upper - bound_tolerance
-    free = ~(at_lower | at_upper)
-
-    optimizer_multipliers = getattr(result.optimizer_result, "multipliers", None)
-    expected_multiplier_count = (
-        equality_jacobian.shape[0] + inequality_jacobian.shape[0] + path_jacobian.shape[0]
+    multipliers = (
+        getattr(result.optimizer_result, "multipliers", None)
+        if config.optimizer == "SLSQP"
+        else None
     )
-    if (
-        config.optimizer == "SLSQP"
-        and optimizer_multipliers is not None
-        and np.asarray(optimizer_multipliers).size == expected_multiplier_count
-    ):
-        # SciPy reports SLSQP's equality multipliers followed by the full
-        # inequality vectors in the same order supplied to minimize. Its
-        # convention is grad(f) - J'lambda for both groups.
-        multipliers = np.asarray(optimizer_multipliers)
-        equality_end = equality_jacobian.shape[0]
-        training_end = equality_end + inequality_jacobian.shape[0]
-        lagrangian_gradient = (
-            gradient
-            - equality_jacobian.T @ multipliers[:equality_end]
-            - inequality_jacobian.T @ multipliers[equality_end:training_end]
-            - path_jacobian.T @ multipliers[training_end:]
-        )
-    elif np.any(free):
-        multiplier_matrix = jacobian[:, free].T
-        if active_inequality_count:
-            multiplier_lower = np.full(jacobian.shape[0], -np.inf)
-            multiplier_upper = np.full(jacobian.shape[0], np.inf)
-            # Inequalities are represented as g(z) >= 0. With the +J'lambda
-            # convention used here, their KKT multipliers must be nonpositive.
-            multiplier_upper[equality_jacobian.shape[0] :] = 0.0
-            multiplier_result = lsq_linear(
-                multiplier_matrix,
-                -gradient[free],
-                bounds=(multiplier_lower, multiplier_upper),
-                lsq_solver="exact",
-                tol=1e-12,
-            )
-            multipliers = multiplier_result.x
-        else:
-            multipliers, *_ = np.linalg.lstsq(
-                multiplier_matrix,
-                -gradient[free],
-                rcond=None,
-            )
-        lagrangian_gradient = gradient + jacobian.T @ multipliers
-    else:
-        multipliers = np.zeros(jacobian.shape[0])
-        lagrangian_gradient = gradient + jacobian.T @ multipliers
-    projected_violation = np.array(lagrangian_gradient, copy=True)
-    projected_violation[at_lower] = np.minimum(lagrangian_gradient[at_lower], 0.0)
-    projected_violation[at_upper] = np.maximum(lagrangian_gradient[at_upper], 0.0)
-    return float(np.max(np.abs(projected_violation)))
+    return _jax_scipy_functions(params, config).kkt_residual(
+        result.decision, lower, upper, multipliers
+    )
+
+
+def _interpolated_dynamics(
+    time: int | float | jax.Array | np.ndarray,
+    state: jax.Array,
+    args: tuple[jax.Array, jax.Array, ModelParams],
+) -> jax.Array:
+    times, controls, params = args
+    control = jnp.stack(tuple(jnp.interp(time, times, controls[:, i]) for i in range(3)))
+    return dynamics(state, control, params)
 
 
 def independently_integrate_controls(
@@ -343,19 +303,10 @@ def independently_integrate_controls(
         )
     )
 
-    def vector_field(
-        time: int | float | jax.Array | np.ndarray,
-        state: jax.Array,
-        args: None,
-    ) -> jax.Array:
-        del args
-        control = jnp.stack(
-            tuple(jnp.interp(time, control_times, controls[:, column]) for column in range(3))
-        )
-        return dynamics(state, control, result.params)
-
+    # A stable vector field and dynamic array arguments let Diffrax reuse its
+    # compiled integrator across starts and parameter points on the same mesh.
     solution = dfx.diffeqsolve(
-        dfx.ODETerm(vector_field),
+        dfx.ODETerm(_interpolated_dynamics),
         dfx.Tsit5(),
         t0=0.0,
         t1=result.params.horizon,
@@ -366,9 +317,11 @@ def independently_integrate_controls(
                 jnp.log(result.params.initial_human_capital),
             ]
         ),
+        args=(control_times, controls, jax.tree.map(jnp.asarray, result.params)),
         saveat=dfx.SaveAt(ts=validation_times),
         stepsize_controller=dfx.PIDController(rtol=1e-9, atol=1e-11),
         max_steps=100_000,
+        throw=False,
     )
     states = np.asarray(solution.ys)
     return np.asarray(validation_times), states[:, 0], np.exp(states[:, 1])
@@ -422,15 +375,37 @@ def diagnose_path(
     asset_tolerance = 1e-6 * max(1.0, abs(result.params.initial_assets))
     projected_kkt = _projected_kkt_residual(result)
     asset_scale = max(1.0, float(np.max(np.abs(result.assets))))
-    integration_accepted = not independent_integration or (
-        asset_error <= 1e-3 * asset_scale
-        and human_capital_relative_error <= 1e-4
-        and minimum_integrated_assets >= result.params.asset_floor - 1e-4 * asset_scale
-    )
-    accepted = result.success and projected_kkt <= 1e-4 and integration_accepted
+    checks = {
+        "max_constraint_violation": (
+            result.max_constraint_violation,
+            result.config.constraint_tolerance,
+        ),
+        "projected_kkt_residual": (projected_kkt, KKT_TOLERANCE),
+    }
+    if independent_integration:
+        checks.update(
+            {
+                "independent_asset_error": (asset_error, 1e-3 * asset_scale),
+                "independent_human_capital_relative_error": (human_capital_relative_error, 1e-4),
+                "independent_asset_floor_shortfall": (
+                    float(np.maximum(0.0, result.params.asset_floor - minimum_integrated_assets)),
+                    1e-4 * asset_scale,
+                ),
+            }
+        )
+    failed_checks: dict[str, float | bool] = {
+        name: value
+        for name, (value, limit) in checks.items()
+        if not (np.isfinite(value) and value <= limit)
+    }
+    if not result.optimizer_success:
+        failed_checks["optimizer_success"] = False
+    if not np.isfinite(result.lifetime_utility):
+        failed_checks["lifetime_utility"] = result.lifetime_utility
     return PathDiagnostics(
         optimizer_success=result.optimizer_success,
-        accepted_success=accepted,
+        accepted_success=not failed_checks,
+        failed_checks=failed_checks,
         lifetime_utility=result.lifetime_utility,
         max_equality_violation=result.max_constraint_violation,
         max_unscaled_dynamic_defect=float(np.max(np.abs(defects))),

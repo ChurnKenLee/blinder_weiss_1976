@@ -1,0 +1,136 @@
+{
+  "spec_id": "bw-asec-entry1983-v1-synthetic",
+  "data_kind": "synthetic",
+  "source": {
+    "survey": "US Current Population Survey, Annual Social and Economic Supplement (Census Bureau and BLS)",
+    "extract": "IPUMS CPS cross-sectional ASEC person CSV, 1992 through 2026 inclusive, unadjusted monetary variables, numeric codes, decimals applied, national sample",
+    "dictionary_vintage": "2026-11-26",
+    "citation_url": "https://doi.org/10.18128/D030.V13.0",
+    "samples_url": "https://cps.ipums.org/cps-action/samples",
+    "dictionary_url": "https://cps.ipums.org/cps-action/variables",
+    "columns": [
+      "YEAR",
+      "SERIAL",
+      "PERNUM",
+      "CPSID",
+      "ASECFLAG",
+      "HFLAG",
+      "ASECWT",
+      "SEX",
+      "AGE",
+      "EDUC",
+      "WORKLY",
+      "CLASSWLY",
+      "WKSWORK1",
+      "WKSWORK2",
+      "UHRSWORKLY",
+      "INCWAGE",
+      "CPI99"
+    ]
+  },
+  "design": {
+    "first_survey_year": 1992,
+    "last_survey_year": 2026,
+    "birth_year_proxy": 1965,
+    "potential_entry_age": 18,
+    "potential_entry_year": 1983,
+    "model_origin_age": 16,
+    "outcome_year_lag": 1,
+    "annual_endowment_hours": 5840
+  },
+  "cohort_rule": "Use post-1991 qualification coding. Choose the single YEAR-AGE cohort whose ages 27 through 61 at interview span this survey vintage. Verify observed support before computing targets. Missing required ages invalidate their windows.",
+  "clock": "Prior calendar year = YEAR-1. Approximate age in that year by AGE-1. Model year = AGE-1-16. Entry at 18 is potential and does not condition on actually starting a job.",
+  "sample": {
+    "demographics": "ASECFLAG=1, SEX=1, EDUC=73 at interview (highest qualification is high school diploma or equivalent, including GED). In 2014 use only HFLAG=0 (traditional 5/8 file).",
+    "paid_worker": "WORKLY=2 and longest prior-year job CLASSWLY in 22,25,27,28 (private or government wage/salary). Exclude self-employed, unpaid family and other worker classes from both outcomes. All-job hours for retained workers may include secondary nonwage work.",
+    "nonworker": "WORKLY=1, no positive work evidence and either INCWAGE=0 or (from 2019) INCWAGE=99999999 because nonworkers are outside the wage universe. CLASSWLY and weeks must be 0 or blank, UHRSWORKLY must be 0, 999 or blank. Assign zero earnings and zero hours. Enrollment alone does not change market work.",
+    "denominator": "Both outcomes use the same records with finite positive ASECWT and valid earnings and hours. Retain reported zeros and survey allocations. Exclude inconsistent responses and unavailable person outcomes from both means. A cell with eligible paid workers but none jointly observed is unsupported.",
+    "schooling_training": "Only hours attached to paid employment count. Pure schooling without work contributes zero. Paid on-the-job training is included in usual job hours."
+  },
+  "earnings": {
+    "concept": "Prior-calendar-year gross wage and salary income as an employee. Multiply nominal INCWAGE by the same survey record's CPI99 (CPI-U multiplier for the income year) to get 1999 US dollars.",
+    "coding": "Keep released nonnegative dollar values including zero, topcodes, replacements and swaps. No additional trimming or multipliers. Exclude missing/NIU codes 99999998 and 99999999 except for the documented nonworker structural skip from the 2019 ASEC."
+  },
+  "hours": {
+    "concept": "Prior-year weeks times usual weekly hours on all jobs, including paid leave. UHRSWORKLY 1-99 for workers, with 99 retained at its public-use cap. 999 is outside the universe.",
+    "weeks": "Use WKSWORK1 in 1-52. For a worker with blank or zero exact weeks and a valid WKSWORK2 bracket, use its midpoint. Inconsistent exact and bracket reports are unavailable. No imputation for missing weekly hours.",
+    "week_brackets": [
+      [
+        1,
+        13
+      ],
+      [
+        14,
+        26
+      ],
+      [
+        27,
+        39
+      ],
+      [
+        40,
+        47
+      ],
+      [
+        48,
+        49
+      ],
+      [
+        50,
+        52
+      ]
+    ],
+    "sensitivity": "Also compute mean hours at each bracket endpoint, holding the included sample fixed.",
+    "endowment": "365 days times 16 waking hours per day. Time available for paid work, learning and leisure after reserving eight hours a day for sleep."
+  },
+  "aggregation": "Person-weighted arithmetic means within single-year outcome ages. Give each specified age equal weight. Log each earnings window mean after averaging. All windows are half-open in model years.",
+  "windows": [
+    {
+      "moment_id": "earnings_growth",
+      "role": "fit",
+      "unit": "log_points",
+      "component": "early",
+      "start": 10,
+      "end": 15,
+      "coefficient": -1
+    },
+    {
+      "moment_id": "earnings_growth",
+      "role": "fit",
+      "unit": "log_points",
+      "component": "later",
+      "start": 20,
+      "end": 25,
+      "coefficient": 1
+    },
+    {
+      "moment_id": "mean_hours",
+      "role": "fit",
+      "unit": "time_share",
+      "component": "midlife",
+      "start": 20,
+      "end": 40,
+      "coefficient": 1
+    },
+    {
+      "moment_id": "late_mean_hours",
+      "role": "holdout",
+      "unit": "time_share",
+      "component": "late",
+      "start": 40,
+      "end": 45,
+      "coefficient": 1
+    }
+  ],
+  "holdout": "Reserve model years 40-44 before fitting or selecting parameters. They enter only late_mean_hours.",
+  "n": "Unweighted count of included person-year records across the union of a moment's windows. A repeat interview counts again. For unavailable targets n counts the observed contributing records in supported cells.",
+  "uncertainty": "First-order Taylor linearization of age-weighted means and both log terms jointly. Sum influence contributions within linked household CPSID across ages and years (YEAR,SERIAL fallback for missing/zero CPSID). Use G/(G-1) across contributing clusters. Unavailable if any required age has fewer than two clusters. Omits geographic PSU clustering and stratification.",
+  "interpretation": "Synthetic cohort of residents at each interview. A lifecycle interpretation assumes that calendar shocks, real wage trends, migration, mortality, changing education and job-class composition have limited effects. CPI-U removes price changes only.",
+  "generation": {
+    "parameters": {
+      "human_capital_productivity": 0.2213,
+      "leisure_weight": 0.994
+    },
+    "intervals": 48
+  }
+}

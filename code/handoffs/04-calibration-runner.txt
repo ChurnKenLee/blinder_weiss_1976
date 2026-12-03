@@ -1,0 +1,23 @@
+Plan 4 | Build and validate a reproducible two-parameter calibration runner
+
+Work in /home/ken/Projects/blinder_weiss_1976. Deliver one command-line entry point that fits human_capital_productivity and leisure_weight by minimum distance, first on synthetic targets and then on real survey targets when available. Read the current working tree and preserve ongoing solver work. The entry point should use Plan 3's shared checked model-moment evaluator and Plan 2's observation rules. A synthetic recovery run can proceed before the survey extract arrives.
+
+1. Define the inputs and one objective.
+   Accept the measurement specification, targets.csv (spec_id, moment_id, role, value, se, unit, n), the Plan 3 parameter bounds/fixed parameters, numerical settings and an output directory. Match rows by ID and verify units, specification, fit/holdout roles, finite values, unique keys and valid weights. The two fitted IDs are earnings_growth and mean_hours. The proposed held-out ID is late_mean_hours.
+
+   For a predicted vector m(theta) and target d, minimize the sum over fit rows of ((m_j(theta)-d_j)/s_j)^2. Use a stated fixed scale per moment. Inverse-variance weighting corresponds to s_j equal to the target's standard error. If standard errors are unavailable, require explicit positive moment scales and record that choice. Preserve raw residuals in their original units. The holdout never enters optimizer decisions, weights, start selection or tuning.
+
+2. Search over economic parameters and record numerical failures.
+   Start with a small deterministic grid over the domain supported by Plan 3 and refine from several distinct outer parameter starts using a bounded derivative-free method. Distinguish these outer starts from the inner starts for the lifecycle path. At each parameter pair, the inner solver chooses its highest-utility accepted path, even if another candidate would match the data better. The checked solver currently defaults to 48 intervals and SLSQP variable scaling.
+
+   Cache repeated evaluations within the run using all settings that affect the result. Log parameter values, fit moments, objective, solver status and candidate utilities. Infeasible evaluations and undefined moments must be ineligible to win. If an optimizer needs a numerical penalty, store the failure separately and verify its returned optimum by a fresh successful solve. An all-failed run should exit with a clear diagnostic. Record boundary solutions and materially different near-minima.
+
+3. Demonstrate recovery and failure handling.
+   Create clearly labeled synthetic target files from known interior parameters in a region Plan 3 finds identifiable. Include an off-grid generating point. In a same-mesh case, run from several outer starts and compare recovered parameters and moments to the truth. Set recovery tolerances before running, informed by solver repeatability and the Plan 3 sensitivity matrix. Add a finer-mesh generation case to measure discretization bias. Exercise the known competing-path neighborhood around a=0.209, leisure_weight=1.0 and report ambiguity if distinct parameter pairs give indistinguishable fit.
+
+   Add focused tests for row matching/units, invalid evaluations and holdout leakage. In particular, altering just the held-out target value should leave the fitted parameters and objective unchanged. Keep expensive mesh and recovery studies reproducible from the command line so routine tests stay fast.
+
+4. Run the empirical fit and deliver evidence.
+   Use the frozen empirical targets and the identification decision from Plan 3. If that study supports fitting only one parameter, implement its documented restriction and label the resulting fit. Re-evaluate the winner, and competitive alternatives if their order is uncertain, at 96 intervals with both inner candidate paths refined and variable scaling enabled. Compare the objective, fitted moments and selected lifecycle. If refinement materially changes the result, re-fit on the finer mesh or report the unresolved numerical range.
+
+   Return the exact commands, versions/settings, estimates and bounds, convergence status, and a table with target, prediction, raw residual, standardized residual and role. Identify synthetic versus empirical inputs in every run. Report the holdout prediction only after the fit is frozen. With two parameters and two fitted moments, synthetic recovery and held-out error are especially informative. If real inputs are unavailable, deliver the runner, tested recovery and exact command/input needed for the pending empirical fit.

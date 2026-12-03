@@ -6,6 +6,7 @@ The terminal bequest is discounted by ``exp(-rho * T)`` in the objective.
 
 from __future__ import annotations
 
+from math import sqrt
 from typing import NamedTuple
 
 import jax
@@ -30,6 +31,16 @@ class ModelParams(NamedTuple):
     initial_assets: float = 5.0
     initial_human_capital: float = 1.0
     asset_floor: float = 0.0
+    training_pay_adjustment: float = 0.0
+
+
+def validate_training_pay_adjustment(adjustment: float) -> None:
+    """Keep the quadratic strictly concave with negative endpoint slopes."""
+    curvature = (sqrt(1.25) - 0.5) ** 2 + adjustment
+    if not 0 < curvature < 1:
+        raise ValueError(
+            "Training pay adjustment requires 0 < (sqrt(1.25) - 0.5)^2 + adjustment < 1"
+        )
 
 
 def benchmark_params(**overrides: float) -> ModelParams:
@@ -57,8 +68,9 @@ def marginal_power_utility(quantity: Array, power: float) -> Array:
 
 def earnings_tradeoff(
     investment_share: Array,
+    adjustment: float = 0.0,
 ) -> Array:
-    """Concave job-earnings tradeoff ``g(x)`` used in the legacy work.
+    """Legacy job-earnings tradeoff plus ``adjustment * x * (1 - x)``.
 
     It satisfies ``g(0) = 1``, ``g(1) = 0``, and has finite negative
     derivatives at both endpoints. Bounds on ``x`` are imposed by the NLP;
@@ -66,20 +78,24 @@ def earnings_tradeoff(
     """
 
     slope = jnp.sqrt(1.25) - 0.5
-    return 1.25 - jnp.square(slope * investment_share + 0.5)
+    baseline = 1.25 - jnp.square(slope * investment_share + 0.5)
+    return baseline + adjustment * investment_share * (1.0 - investment_share)
 
 
 def earnings_tradeoff_prime(
     investment_share: Array,
+    adjustment: float = 0.0,
 ) -> Array:
     """Analytic derivative of :func:`earnings_tradeoff`."""
 
     slope = jnp.sqrt(1.25) - 0.5
-    return -2.0 * slope * (slope * investment_share + 0.5)
+    return -2.0 * slope * (slope * investment_share + 0.5) + adjustment * (
+        1.0 - 2 * investment_share
+    )
 
 
-def effective_earnings_share(hours: Array, training_time: Array) -> Array:
-    """Return ``h * g(q / h)`` without dividing by hours.
+def effective_earnings_share(hours: Array, training_time: Array, adjustment: float = 0.0) -> Array:
+    """Return ``h * g(q / h)`` with a finite value at zero hours.
 
     ``q = h * x`` is time spent accumulating human capital. The quadratic
     benchmark tradeoff has ``g(x) = 1 - b*x - b**2*x**2``, so its perspective
@@ -90,7 +106,9 @@ def effective_earnings_share(hours: Array, training_time: Array) -> Array:
     slope = jnp.sqrt(1.25) - 0.5
     safe_hours = jnp.where(hours > 0.0, hours, 1.0)
     return (
-        hours - slope * training_time - jnp.square(slope) * jnp.square(training_time) / safe_hours
+        hours
+        - (slope - adjustment) * training_time
+        - (jnp.square(slope) + adjustment) * jnp.square(training_time) / safe_hours
     )
 
 
@@ -128,7 +146,20 @@ def dynamics(
     assets, log_human_capital = state
     consumption, hours, training_time = control
     human_capital = jnp.exp(log_human_capital)
-    earnings = effective_earnings_share(hours, training_time) * human_capital
+    # SLSQP may evaluate q > h, even when both are within roundoff of zero.
+    # Use the tangent at q=h there: g(1)=0, so it equals (q-h)*g'(1).
+    # Mask the quadratic's input too, so autodiff never forms (q/h)^2
+    # on that branch. On the feasible cone the original perspective applies.
+    above_hours = training_time > hours
+    earnings_share = jnp.where(
+        above_hours,
+        (training_time - hours)
+        * earnings_tradeoff_prime(jnp.asarray(1.0), params.training_pay_adjustment),
+        effective_earnings_share(
+            hours, jnp.where(above_hours, 0.0, training_time), params.training_pay_adjustment
+        ),
+    )
+    earnings = earnings_share * human_capital
     asset_growth = params.interest_rate * assets + earnings - consumption
     log_human_capital_growth = (
         params.human_capital_productivity * training_time - params.human_capital_depreciation

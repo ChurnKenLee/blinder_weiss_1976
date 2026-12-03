@@ -32,6 +32,7 @@ from .model import (
     bequest_utility,
     effective_earnings_share,
     flow_utility,
+    validate_training_pay_adjustment,
 )
 
 
@@ -194,6 +195,7 @@ class BellmanDiagnostics:
 
 
 def _validate_config(params: ModelParams, config: BellmanConfig) -> None:
+    validate_training_pay_adjustment(params.training_pay_adjustment)
     if params.horizon <= 0.0:
         raise ValueError("horizon must be positive")
     if config.periods < 1:
@@ -343,7 +345,9 @@ def constant_control_transition(
         asset_factor * duration * _exprel((human_capital_growth - params.interest_rate) * duration)
     )
     consumption_factor = duration * _exprel(params.interest_rate * duration)
-    earnings_capacity = effective_earnings_share(hours, training_time) * jnp.exp(log_human_capital)
+    earnings_capacity = effective_earnings_share(
+        hours, training_time, params.training_pay_adjustment
+    ) * jnp.exp(log_human_capital)
     next_assets = (
         asset_factor * assets + income_factor * earnings_capacity - consumption_factor * consumption
     )
@@ -370,7 +374,9 @@ def maximum_feasible_consumption(
     asset_factor, income_factor, consumption_factor = _transition_factors(
         human_capital_growth, params.interest_rate, checkpoint_times
     )
-    earnings_capacity = effective_earnings_share(hours, training_time) * jnp.exp(log_human_capital)
+    earnings_capacity = effective_earnings_share(
+        hours, training_time, params.training_pay_adjustment
+    ) * jnp.exp(log_human_capital)
     assets_without_consumption = (
         assets[..., None] * asset_factor + earnings_capacity[..., None] * income_factor
     )

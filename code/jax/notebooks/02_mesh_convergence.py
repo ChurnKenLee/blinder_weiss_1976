@@ -29,15 +29,15 @@ def _(mo):
 def _():
     import matplotlib.pyplot as plt
     import numpy as np
-    from blinder_weiss import SolverConfig, diagnose_path, solve_mesh_sequence
+    from blinder_weiss import SolverConfig, diagnose_path, pilot_moments, solve_mesh_sequence
 
-    return SolverConfig, diagnose_path, np, plt, solve_mesh_sequence
+    return SolverConfig, diagnose_path, np, pilot_moments, plt, solve_mesh_sequence
 
 
 @app.cell
 def _(mo):
     finest_mesh_input = mo.ui.dropdown(
-        options={"24 intervals": 24, "48 intervals": 48},
+        options={"24 intervals": 24, "48 intervals": 48, "96 intervals": 96},
         value="24 intervals",
         label="Finest mesh",
     )
@@ -59,7 +59,7 @@ def _(
         not convergence_button.value,
         mo.callout("Press **Run convergence study** to solve all meshes.", kind="info"),
     )
-    convergence_meshes = [8, 12, 24] if finest_mesh_input.value == 24 else [8, 12, 24, 48]
+    convergence_meshes = [n for n in (8, 12, 24, 48, 96) if n <= finest_mesh_input.value]
     convergence_config = SolverConfig(
         scheme="hermite-simpson",
         optimizer="SLSQP",
@@ -71,11 +71,17 @@ def _(
 
 
 @app.cell
-def _(convergence_diagnostics, convergence_results, mo):
+def _(convergence_diagnostics, convergence_results, mo, pilot_moments):
     convergence_rows = []
     for convergence_result, convergence_diagnostic in zip(
         convergence_results, convergence_diagnostics, strict=True
     ):
+        _moments = (
+            pilot_moments(convergence_result) if convergence_diagnostic.accepted_success else {}
+        )
+        _failures = ", ".join(
+            f"{name}={value:.3g}" for name, value in convergence_diagnostic.failed_checks.items()
+        )
         convergence_rows.append(
             "| "
             + " | ".join(
@@ -86,14 +92,18 @@ def _(convergence_diagnostics, convergence_results, mo):
                     f"{convergence_result.max_constraint_violation:.2e}",
                     f"{convergence_diagnostic.projected_kkt_residual:.2e}",
                     f"{convergence_diagnostic.independent_asset_error:.2e}",
+                    f"{_moments['earnings_growth']:.5f}" if _moments else "—",
+                    f"{_moments['mean_hours']:.5f}" if _moments else "—",
+                    _failures or "—",
                 ]
             )
             + " |"
         )
     convergence_table = "\n".join(
         [
-            "| Intervals | Accepted | Utility | Constraint | KKT | ODE asset error |",
-            "|---:|:---:|---:|---:|---:|---:|",
+            "| Intervals | Accepted | Utility | Constraint | KKT | ODE asset error "
+            "| Log earnings growth | Mean hours | Failed checks |",
+            "|---:|:---:|---:|---:|---:|---:|---:|---:|:---|",
             *convergence_rows,
         ]
     )

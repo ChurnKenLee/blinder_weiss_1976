@@ -423,13 +423,14 @@ diagnostics.
 
 ### 4.5 Differentiability choices in the model
 
-The optimizer-facing functions avoid clipping controls internally. Clipping
-would insert nondifferentiable kinks and could make the derivative inconsistent
-with the explicit NLP bounds. Bounds are handled by the optimizer instead.
-
-The safe retirement evaluation of \(h g(q/h)\) is written analytically in
-terms of \((h,q)\). It is continuous on the feasible cone and gives JAX a
-well-defined computation at \((0,0)\).
+The box bounds give nonnegative hours and training. SLSQP can still try
+\(q>h\) while it enforces the training inequality. Near retirement, dividing
+these two roundoff-sized numbers can make the derivatives of earnings very
+large. On that side the collocation dynamics use the tangent
+\((q-h)g'(1)\). It agrees in value and first derivatives with \(h g(q/h)\)
+at positive \(q=h\). Feasible controls use the original earnings perspective.
+At the vertex \((0,0)\) the perspective is continuous and the implementation
+selects the pure-work supporting plane.
 
 ## 5. Nonlinear optimization theory
 
@@ -451,11 +452,9 @@ Here \(C\) contains the initial conditions and collocation defects. \(G\)
 contains the training-time and midpoint-asset slacks. The box bounds contain
 the remaining pointwise restrictions.
 
-This NLP is smooth but generally nonconvex. Concavity of period utility alone
-does not imply that every transformed dynamic constraint or the complete
-finite-dimensional feasible set is convex. A solver's success therefore means
-that it found a locally optimal feasible point satisfying first-order
-conditions to tolerance, not that it proved a unique global optimum.
+The NLP is generally nonconvex, and the earnings perspective has a corner
+at retirement. The diagnostics assess local first-order conditions for the
+discretized path. Global optimality requires a separate argument.
 
 ### 5.2 Sequential quadratic programming and SLSQP
 
@@ -472,13 +471,46 @@ an iterate \(Z_k\), SQP approximately:
 JAX supplies the objective gradient and constraint Jacobians. SLSQP builds the
 second-order approximation internally, so the code does not provide a Hessian.
 
-The borrowing limit can become active only after many iterations. At that
-point SLSQP's accumulated quasi-Newton approximation may describe the previous
-active set better than the final one. The implementation therefore performs
-one warm restart from the reported solution. Restarting resets the
-quasi-Newton model while preserving the candidate path. The restarted result
-is retained only if the optimizer again succeeds and the minimized objective
-does not worsen.
+The default objective tolerance is `1e-11`. A warm restart from the first
+successful result resets SLSQP's quasi-Newton approximation. A replacement
+must succeed, meet discrete feasibility, and have a minimized objective
+at most `1e-10` above the incumbent's. Against a feasible incumbent, the restart
+must also preserve or improve its KKT residual. A lower objective permits a
+higher residual within the acceptance threshold of `1e-4`.
+
+#### Benchmark restart trace
+
+At revision `5827fb1` the CPU run used the original default `ftol=1e-9`.
+Every candidate below returned optimizer success. The objective is negative
+lifetime utility divided by 70. Feasibility is the largest scaled equality,
+inequality or box violation. Each KKT column gives the maximum absolute
+projected derivative, variable, zero-based node and model year. The second
+calculation fits sign-constrained active multipliers at the same vector.
+
+| 24-interval start | Candidate | Objective | Feasibility | SciPy KKT, variable [node], year | Rebuilt KKT, variable [node], year | Active bounds at SciPy maximum |
+|---|---|---:|---:|---|---|---|
+| Standalone | Original | 1.421343143261 | 2.02e-11 | 3.68e-3, h[23], 67.08 | 3.09e-3, h[23], 67.08 | h free, q lower |
+| Standalone | Restart | 1.421343066101 | 1.84e-10 | 5.81e-4, h[21], 61.25 | 6.92e-7, A[19], 55.42 | h and q lower, h−q active |
+| 8 → 12 → 24 | Original | 1.421343161370 | 1.53e-11 | 3.55e-3, h[22], 64.17 | 2.68e-3, h[22], 64.17 | h free, q lower |
+| 8 → 12 → 24 | Restart | 1.421343094623 | 2.60e-13 | 1.04e2, h[24], 70.00 | 1.49e-3, c[24], 70.00 | h and q lower, h−q active |
+
+The reconstructed asset and consumption maxima are on free variables.
+The sign convention is \(\nabla f-J^T\lambda\), with rows ordered as
+equalities, training slacks and midpoint asset slacks. All four reported
+inequality multiplier vectors were nonnegative. Their largest absolute
+multiplier–slack product was `1.41e-13`. Lower bounds admit positive
+Lagrangian derivatives and upper bounds admit negative ones.
+
+The old rule retained both restarts. On the warm restart terminal
+\(h=5.92\times10^{-18}\) and \(q=1.44\times10^{-15}\) gave \(q/h=243\).
+The terminal training multiplier was 98.26 and the terminal asset-defect
+Jacobian had an entry of magnitude 1,012. The returned multipliers greatly
+overstated the residual. Even the same-vector fit exceeded `1e-4`, while
+the standalone restart passed with fitted multipliers. Tightening the original
+solver alone gave `2.79e-7` on the standalone 24-interval solve, but worsened
+the warm 12-interval residual from `2.32e-5` to `6.30e-2` on restart.
+With the corrected dynamics and defaults, the warm 24-interval restart took
+the SciPy residual from `1.94e-3` to `1.03e-6`.
 
 ### 5.3 Other backends
 
@@ -545,10 +577,15 @@ therefore projects the Lagrangian gradient as follows:
 - lower bound: retain only its negative part;
 - upper bound: retain only its positive part.
 
-The maximum absolute projected component is reported as the projected KKT
-residual. For SLSQP, the code uses the signed equality and inequality
-multipliers returned by SciPy. Other backends fall back to a constrained
-least-squares reconstruction from active-constraint Jacobians.
+The reported KKT residual takes the maximum of the projected stationarity
+error, inequality dual-sign error and complementarity errors, including the
+implied box multipliers. SLSQP's multipliers come from its final quadratic
+subproblem. If these fail the check or are unavailable, bounded least squares
+fits equality multipliers and nonnegative multipliers on all active inequalities
+and box normals. The activity tolerance is `1e-6`. Fitting the full gradient
+accounts for dependent normals when hours, training time and their difference
+all vanish. The diagnostic evaluates the resulting certificate at the original
+decision vector and keeps the smaller verified residual.
 
 This residual is calculated for the scaled NLP actually sent to the optimizer.
 Its numerical threshold should therefore be interpreted together with the
@@ -565,11 +602,8 @@ economically and numerically accepted path.
 
 ### 6.1 Feasibility checks
 
-The solver recomputes
-
-- the scaled initial-condition and dynamic residuals;
-- the minimum value of \(h-q\);
-- the minimum midpoint asset slack.
+The solver recomputes the scaled initial-condition and dynamic residuals,
+the training and midpoint asset slacks, and violations of every box bound.
 
 The remaining pointwise restrictions are supplied as explicit optimizer box
 bounds. The result object and diagnostics report the economically important
@@ -634,17 +668,134 @@ errors. A convincing result should show:
 - declining between-node borrowing-limit error;
 - continued feasibility and stationarity.
 
-In the current environment, the benchmark sequence gives approximately:
+The benchmark CPU run with `JAX_PLATFORMS=cpu`, `OPENBLAS_NUM_THREADS=1`
+and `OMP_NUM_THREADS=1` gave the following warm-start sequence.
 
 | Intervals | Utility | KKT residual | Asset ODE error | Dense minimum assets | Accepted |
 |---:|---:|---:|---:|---:|:---:|
-| 8 | -99.616399 | \(7.07\times10^{-7}\) | 0.06145 | -0.23726 | No |
-| 12 | -99.540474 | \(1.23\times10^{-8}\) | 0.02895 | -0.06082 | No |
-| 24 | -99.494016 | \(2.37\times10^{-6}\) | 0.00219 | \(-6.64\times10^{-5}\) | Yes |
+| 8 | -99.616399 | 5.19e-9 | 0.06145 | -0.23726 | No |
+| 12 | -99.540474 | 2.20e-8 | 0.02895 | -0.06082 | No |
+| 24 | -99.494015 | 1.03e-6 | 0.00220 | -6.64e-5 | Yes |
+| 48 | -99.488879 | 8.64e-5 | 0.000176 | -8.47e-6 | Yes |
+| 96 | -99.488653 | 4.48e-5 | 0.0000484 | -1.07e-6 | Yes |
 
-The coarse solutions satisfy their NLP constraints but fail the independent
-continuous-path test. That is useful information rather than a solver failure:
-it demonstrates why collocation residuals alone are not enough.
+The 8- and 12-interval paths pass discrete feasibility and stationarity.
+Both fail the independent asset-error and borrowing-limit checks.
+
+#### Pilot moment stability
+
+Each entry below pairs log earnings growth with mean hours. Earnings growth
+is the difference of the log window means in years 20–25 and 10–15, in that
+order. Hours are averaged over years 20–40. `pilot_moments()` linearly
+interpolates node outputs and integrates from the exact window endpoints.
+The absolute mesh tolerances were 0.01 log points and 0.005 of the time
+endowment. Each parameter changed individually from the benchmark.
+
+The 24- and 48-interval paths used standalone starts with default
+Hermite–Simpson/SLSQP settings. Each 96-interval solve started from its
+interpolated 48-interval solution. Every path received full `diagnose_path()`
+checks. Deltas are signed differences and use accepted paths only.
+
+| Productivity, leisure weight | Accepted 24/48/96 | 48-interval moments | 48 minus 24 | 96 minus 48 | 48 minus 48 benchmark |
+|---|---|---|---|---|---|
+| 0.220, 1.00 | Yes/Yes/Yes | 0.743993, 0.503506 | +0.009798, +0.000310 | +0.001287, −0.000122 | 0, 0 |
+| 0.209, 1.00 | Yes/Yes/Yes | 0.955871, 0.498218 | +0.013560, +0.000376 | −0.001565, +0.000121 | +0.211878, −0.005288 |
+| 0.231, 1.00 | Yes/Yes/Yes | 0.580194, 0.502152 | +0.050647, −0.000856 | −0.004125, +0.000076 | −0.163799, −0.001355 |
+| 0.220, 0.95 | Yes/Yes/Yes | 0.650359, 0.513990 | +0.007001, +0.000499 | −0.000058, +0.000013 | −0.093634, +0.010484 |
+| 0.220, 1.05 | No/Yes/Yes | 0.839211, 0.492060 | — | +0.004461, +0.000395 | +0.095218, −0.011446 |
+
+At leisure weight 1.05 the 24-interval path failed only
+`independent_asset_floor_shortfall`, measuring 0.007593 against a limit of
+0.001564. At leisure weight 0.95 the 48-interval KKT residual of
+`9.90e-5` was the closest to the acceptance boundary.
+
+For these single-start paths, 48 was the coarsest tested mesh that met
+both moment tolerances across the five points. All four conditional parameter
+responses keep their signs under refinement. The smallest hours response,
+at productivity 0.231, moves from −0.001355 to −0.001156. The largest
+change in an earnings response is 0.005412 log points at that same point.
+The tests cover the listed one-at-a-time perturbations.
+
+At the benchmark both standalone and 8 → 12 → 24 → 48 → 96 starts passed on
+the three finer meshes. The warm-minus-standalone moment differences were
+(−0.000625, +0.000057) at 24, (−0.000402, +0.000040) at 48, and
+(−0.000454, +0.000048) at 96. The standalone 96-interval levels were
+(0.746013, 0.503336).
+
+#### Comparing local solutions
+
+`solve_lifecycle_multistart()` solves two constant-asset initial guesses
+with hours 0.35 and investment shares 0.0 and 0.8. Each candidate receives
+full diagnostics. `best_accepted` selects the highest lifetime utility among
+the accepted paths and returns `None` if every candidate fails. The starting
+labels describe initial guesses. Several guesses can converge to the same
+path, and two guesses do not exhaust all possible local optima.
+
+The default for this entry point is 48 Hermite–Simpson intervals and
+`scale_slsqp_variables=True`. Internally SLSQP optimizes
+`z = decision / scale`. Each scale contains a factor of √N to account for
+the order 1/N weight of a node in the mean-utility objective. Wealth and
+consumption also use the model's initial wealth and income scales. The chain
+rule scales the gradient and Jacobian columns. The objective, constraint rows
+and their multipliers retain their units. The solver converts the decision
+back to model units, maps retirement controls within 32 float64 epsilons of
+zero to the exact vertex, and evaluates the actual returned path. At a
+preliminary 48-interval candidate, a change of at most 7.6e-16 in working
+and training time restored the vertex derivative. The reconstructed KKT
+residual fell from 2.59e-4 to 3.07e-8 with the same objective and maximum
+constraint violation.
+
+Both starts passed full diagnostics at all five points on 48 intervals.
+Interpolating **each** candidate to 96 intervals and solving again gave
+ten accepted paths on the finer mesh. Each row gives the best accepted
+48-interval path and compares it with the best accepted 96-interval path.
+The gap is the absolute difference in lifetime utility between the two
+48-interval candidates.
+
+| Productivity, leisure weight | Utility gap | Selected utility | Log earnings growth | Mean hours | 96 minus 48 growth | 96 minus 48 hours |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.220, 1.00 | <1e-8 | −99.488879 | 0.743832 | 0.503531 | +0.002138 | −0.000188 |
+| 0.209, 1.00 | 0.328062 | −101.924195 | −1.217881 | 0.070534 | −0.001082 | +0.000274 |
+| 0.231, 1.00 | <1e-8 | −96.882315 | 0.580215 | 0.502153 | −0.005256 | +0.000193 |
+| 0.220, 0.95 | <1e-8 | −96.390434 | 0.650386 | 0.513991 | −0.000513 | +0.000058 |
+| 0.220, 1.05 | 1.247369 | −102.543471 | 0.839172 | 0.492064 | +0.004355 | +0.000402 |
+
+At productivity 0.209, the low-training start reached the higher-utility
+path. Its utility advantage was 0.327694 at 96 intervals. At leisure
+weight 1.05, the high-training start reached the higher-utility path.
+The two-start result changes the earlier single-start inference about
+lower productivity. Selected mean hours fall from 0.503531 to 0.070534,
+and earnings growth falls from 0.743832 to −1.217881.
+
+#### Calibration sweep timing
+
+Each row timed the five parameter points sequentially in a fresh process,
+with 48 intervals, full diagnostics and the same four CPU cores on an Intel
+Core Ultra 9 275HX. The settings were `JAX_PLATFORMS=cpu`,
+`OPENBLAS_NUM_THREADS=1` and `OMP_NUM_THREADS=1`. Times include initial
+JAX compilation. Iterations include restarts.
+
+| Starts and SLSQP settings | Wall time | Iterations | Accepted candidates |
+|---|---:|---:|---:|
+| Original single start, unscaled | 43.8 s | 5,193 | 5/5 |
+| Low and high training starts, unscaled | 75.8 s | 9,355 | 8/10 |
+| Low and high training starts, scaled | 15.6 s | 1,162 | 10/10 |
+
+The unscaled low-training start failed the KKT check at the benchmark
+(2.25e-4) and at leisure weight 1.05 (2.43e-4). In the scaled run, the
+largest KKT residual on either mesh was below 1e-4.
+
+Diffrax now receives the controls and parameters as array arguments to a
+shared vector field. This lets it reuse the compiled integration on a given
+mesh. At 24 intervals, changing leisure weight from 0.95 to 1.05 took
+0.002 s for the second integration, compared with 0.410 s with a fresh
+vector-field closure. Both implementations returned identical sampled assets
+and human capital at the two test paths.
+
+In a separate profile of the original 48-interval benchmark, SciPy's CPU
+SLSQP routine accounted for 6.7 of 12.2 seconds including full diagnostics.
+JAX reported `CUDA_ERROR_NO_DEVICE` through the project's GPU launcher.
+The timing comparison measures CPU performance only.
 
 ### 6.5 Continuous-time first-order conditions
 
@@ -802,11 +953,8 @@ print(diagnostics.regime_sequence)
 print(diagnostics.projected_kkt_residual)
 ```
 
-On the current environment, the standalone 24-interval benchmark has utility
-about \(-99.494015\), maximum constraint violation about
-\(1.9\times10^{-11}\), projected KKT residual about \(3.1\times10^{-6}\), and
-the four regimes in the expected order. Small last-digit differences across
-BLAS implementations, CPU architectures, and package versions are normal.
+For calibration callers, the [checked-path example](README.md#consuming-a-checked-path)
+branches on full acceptance before computing the pilot moments.
 
 Run the automated checks with:
 

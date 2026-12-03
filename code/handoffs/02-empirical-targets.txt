@@ -1,0 +1,23 @@
+Plan 2 | Build reproducible empirical targets for the Blinder–Weiss pilot
+
+Work in /home/ken/Projects/blinder_weiss_1976. Deliver one command that turns a documented survey extract into the two fitted moments and one held-out moment below. The consumers are a model-side identification study and a minimum-distance calibration runner. The repository has concurrent solver edits. Read the working tree and preserve those edits. The code map designates code/r/ for new R analysis. The legacy Stata scripts and output PDFs are useful for tracing the old estimates.
+
+1. Establish the observation rules and coverage before looking at model fit.
+   Start with code/legacy/stata/us_profile.do. It computes weighted mean log income for full-time, full-year men and defines potential experience using schooling. Inspect the extract's data dictionary and the actual codes. The script references data/us_profile.dta, which was absent at handoff. Locate a usable extract or a comparable accessible public source. Document the survey, vintage, variable list and reproducible input reference.
+
+   Proposed pilot: US men who completed high school as their highest qualification, from one narrow entry cohort. Choose the cohort from actual year-by-age coverage, with the selection rule recorded before fitting. Define entry year and the model-time origin separately. For example, model time could start at age 16 while potential labor-market entry for a high-school graduate occurs at 18. Fix a common denominator for earnings and hours. The proposed pilot includes nonworkers with genuine zero outcomes, so a deterministic path that leaves paid work is compared with the same population definition. Record rules for self-employment, schooling and unavailable observations.
+
+2. Implement the three moments and freeze a measurement specification.
+   Use half-open model-year windows. Compute survey-weighted arithmetic means within single-year age cells, then average equally across years in each window to mirror the model's time average. Account for the reference year of each survey outcome. Inspect age coverage and cell counts, including years with missing hours. Make missing support explicit.
+
+   earnings_growth | fit | log of mean real annual labor earnings in [20,25) minus log of the mean in [10,15). Take logs after averaging. Fix the earnings concept, deflator, base year and top-code treatment.
+   mean_hours | fit | mean annual market-work hours in [20,40), divided by a fixed annual time endowment. Record the denominator and its economic interpretation. Count paid on-the-job training as work and pure schooling as zero market work.
+   late_mean_hours | holdout | same hours measure in [40,45). Reserve these observations before fitting. If coverage requires a different holdout, freeze a disjoint window before inspecting model fit and carry it through the specification.
+
+   Annual hours need compatible weeks and hours per week. Handle interval-coded weeks, survey-specific missing codes, unpaid work, and structural zeros explicitly. Document any approximation and quantify its effect when possible. Check that a cohort followed across calendar years is interpretable as a synthetic cohort and record the time-trend assumptions. Relevant official definitions: https://usa.ipums.org/usa-action/variables/INCWAGE, https://usa.ipums.org/usa-action/variables/UHRSWORK, https://usa.ipums.org/usa-action/variables/WKSWORK1.
+
+3. Deliver a small, inspectable interface.
+   Produce targets.csv with columns spec_id, moment_id, role, value, se, unit, n. The unique key is (spec_id, moment_id). Define n for multi-window moments and retain the component cell counts and means. Accompany it with a versioned machine-readable measurement specification containing the exact cohort, sample rules, clock, windows, normalization, aggregation, units and source. Put generated data products under output/ and keep regeneration code in the project. Estimate standard errors using the source's survey design or a documented approximation. Propagate uncertainty through the complete log-growth contrast. Mark unavailable uncertainty explicitly.
+
+4. Verify and hand off.
+   Use a hand-computable fixture with unequal weights, a nonworker, a missing code and a window-boundary observation. Verify an actual target from the intermediate cells. Return the command, the target table, coverage, assumptions, and file paths. If the real extract remains unavailable, finish and exercise the builder on a clearly labeled fixture and give the exact extract specification needed. Mark empirical estimates pending. The fixture is for testing only.

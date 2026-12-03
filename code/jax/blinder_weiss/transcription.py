@@ -229,7 +229,9 @@ def make_initial_guess(
     log_human_capital = log_initial_human_capital + log_growth * times
     human_capital = np.exp(log_human_capital)
     assets = np.full(layout.nodes, params.initial_assets)
-    tradeoff = float(earnings_tradeoff(jnp.asarray(investment_share)))
+    tradeoff = float(
+        earnings_tradeoff(jnp.asarray(investment_share), params.training_pay_adjustment)
+    )
     consumption = params.interest_rate * assets + hours * tradeoff * human_capital
 
     states = np.column_stack((assets, log_human_capital))

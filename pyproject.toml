@@ -24,6 +24,7 @@ dev = [
     "debugpy>=1.8.21",
     "marimo>=0.23.14",
     "pytest>=9.0.2",
+    "python-dotenv>=1.2.4",
     "ruff>=0.15.22",
 ]
 

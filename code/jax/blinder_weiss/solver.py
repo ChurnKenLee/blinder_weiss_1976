@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from itertools import pairwise
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from cyipopt import minimize_ipopt
-from scipy.optimize import Bounds, NonlinearConstraint, OptimizeResult, minimize
+from scipy.optimize import Bounds, NonlinearConstraint, OptimizeResult, lsq_linear, minimize
 from scipy.sparse import coo_array
 
-from .model import ModelParams, benchmark_params, earnings_tradeoff
+from .model import (
+    ModelParams,
+    benchmark_params,
+    earnings_tradeoff,
+    validate_training_pay_adjustment,
+)
 from .transcription import (
     CollocationScheme,
     DecisionLayout,
@@ -37,12 +44,13 @@ class SolverConfig:
     optimizer: str = "SLSQP"
     max_iterations: int = 2_000
     slsqp_restarts: int = 1
-    objective_tolerance: float = 1e-9
+    objective_tolerance: float = 1e-11
     constraint_tolerance: float = 1e-7
     consumption_floor: float = 1e-8
     leisure_floor: float = 1e-8
     terminal_asset_floor: float = 1e-8
     display: bool = False
+    scale_slsqp_variables: bool = False
 
 
 @dataclass(frozen=True)
@@ -75,7 +83,11 @@ class CollocationResult:
 
     @property
     def wage(self) -> np.ndarray:
-        tradeoff = np.asarray(earnings_tradeoff(jnp.asarray(self.investment_share)))
+        tradeoff = np.asarray(
+            earnings_tradeoff(
+                jnp.asarray(self.investment_share), self.params.training_pay_adjustment
+            )
+        )
         return tradeoff * self.human_capital
 
     @property
@@ -84,6 +96,7 @@ class CollocationResult:
 
 
 def _validate_inputs(params: ModelParams, config: SolverConfig) -> None:
+    validate_training_pay_adjustment(params.training_pay_adjustment)
     if config.intervals < 2:
         raise ValueError("At least two collocation intervals are required")
     if config.scheme not in ("trapezoid", "hermite-simpson"):
@@ -103,9 +116,116 @@ def _validate_inputs(params: ModelParams, config: SolverConfig) -> None:
             raise ValueError(f"{name} cannot be zero; use a small nonzero value")
 
 
-def _jax_scipy_functions(
-    params: ModelParams, config: SolverConfig
-) -> tuple[Any, Any, Any, Any, Any, Any, Any, Any]:
+KKT_TOLERANCE = 1e-4
+
+
+class _CollocationFunctions(NamedTuple):
+    objective: Callable[[np.ndarray], float]
+    gradient: Callable[[np.ndarray], np.ndarray]
+    equalities: Callable[[np.ndarray], np.ndarray]
+    equality_jacobian: Callable[[np.ndarray], np.ndarray]
+    training: Callable[[np.ndarray], np.ndarray]
+    training_jacobian: Callable[[np.ndarray], np.ndarray]
+    path: Callable[[np.ndarray], np.ndarray]
+    path_jacobian: Callable[[np.ndarray], np.ndarray]
+
+    def max_violation(self, x: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> float:
+        return float(
+            np.max(
+                [
+                    np.max(np.abs(self.equalities(x))),
+                    -np.min(self.training(x)),
+                    -np.min(self.path(x)),
+                    np.max(lower - x),
+                    np.max(x - upper),
+                ]
+            )
+        )
+
+    def kkt_residual(
+        self, x: np.ndarray, lower: np.ndarray, upper: np.ndarray, multipliers: np.ndarray | None
+    ) -> float:
+        # SciPy orders the rows as equalities, h-q, then midpoint assets.
+        gradient = self.gradient(x)
+        equality = self.equality_jacobian(x)
+        inequality = np.vstack((self.training_jacobian(x), self.path_jacobian(x)))
+        slack = np.concatenate((self.training(x), self.path(x)))
+        active_tolerance = 1e-6
+        at_lower = x <= lower + active_tolerance
+        at_upper = x >= upper - active_tolerance
+
+        def residual(eq_dual: np.ndarray, ineq_dual: np.ndarray) -> float:
+            lag = gradient - equality.T @ eq_dual - inequality.T @ ineq_dual
+            # For minimization the derivative may be positive at a lower bound
+            # and negative at an upper bound. Recover the implied box duals.
+            lower_dual = np.where(at_lower, np.maximum(lag, 0.0), 0.0)
+            upper_dual = np.where(at_upper, np.maximum(-lag, 0.0), 0.0)
+            return float(
+                np.max(
+                    [
+                        np.max(np.abs(lag - lower_dual + upper_dual)),
+                        -np.min(ineq_dual),
+                        np.max(np.abs(ineq_dual * slack)),
+                        np.max(np.abs(lower_dual[at_lower] * (x - lower)[at_lower]), initial=0.0),
+                        np.max(np.abs(upper_dual[at_upper] * (upper - x)[at_upper]), initial=0.0),
+                    ]
+                )
+            )
+
+        supplied = np.inf
+        if multipliers is not None and np.shape(multipliers) == (len(equality) + len(slack),):
+            supplied = residual(multipliers[: len(equality)], multipliers[len(equality) :])
+            if supplied <= KKT_TOLERANCE:
+                return supplied
+
+        # A QP multiplier can be stale at the returned NLP decision. Fit
+        # nonnegative multipliers on *all* active inequalities and box bounds.
+        # At retirement, h=q=0 activates three dependent normals at once.
+        active = slack <= active_tolerance
+        identity = np.eye(len(x))
+        normals = np.vstack((equality, inequality[active], identity[at_lower], -identity[at_upper]))
+        if not np.isfinite(normals).all() or not np.isfinite(gradient).all():
+            return np.inf
+        dual_lower = np.zeros(len(normals))
+        dual_lower[: len(equality)] = -np.inf
+        fit = lsq_linear(normals.T, gradient, bounds=(dual_lower, np.inf), method="bvls", tol=1e-12)
+        ineq_dual = np.zeros(len(slack))
+        ineq_dual[active] = fit.x[len(equality) : len(equality) + np.count_nonzero(active)]
+        rebuilt = residual(fit.x[: len(equality)], ineq_dual)
+        return float(np.fmin(supplied, rebuilt))
+
+
+def _prefer_slsqp_restart(
+    incumbent: OptimizeResult,
+    restart: OptimizeResult,
+    functions: _CollocationFunctions,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    constraint_tolerance: float,
+) -> bool:
+    if not (restart.success and restart.fun <= incumbent.fun + 1e-10):
+        return False
+    if not functions.max_violation(restart.x, lower, upper) <= constraint_tolerance:
+        return False
+    if not functions.max_violation(incumbent.x, lower, upper) <= constraint_tolerance:
+        return True
+
+    def stationarity(candidate: OptimizeResult) -> float:
+        return functions.kkt_residual(
+            candidate.x, lower, upper, getattr(candidate, "multipliers", None)
+        )
+
+    # An objective improvement may trade some stationarity within tolerance.
+    # A near tie with no improvement must preserve or improve both measures.
+    limit = stationarity(incumbent)
+    if restart.fun < incumbent.fun:
+        limit = max(KKT_TOLERANCE, limit)
+    return stationarity(restart) <= limit
+
+
+# Reuse the most recent compiled derivatives when diagnose_path follows a solve.
+@lru_cache(maxsize=1)
+def _jax_scipy_functions(params: ModelParams, config: SolverConfig) -> _CollocationFunctions:
     objective_jax = jax.jit(
         lambda decision: scaled_negative_objective(
             decision,
@@ -155,7 +275,7 @@ def _jax_scipy_functions(
     def path_slack_jacobian_np(decision: np.ndarray) -> np.ndarray:
         return np.asarray(path_slack_jacobian_jax(jnp.asarray(decision)), dtype=np.float64)
 
-    return (
+    return _CollocationFunctions(
         objective_np,
         gradient_np,
         constraints_np,
@@ -218,6 +338,79 @@ def _path_constraint_sparsity(intervals: int) -> tuple[np.ndarray, np.ndarray]:
     return np.asarray(rows, dtype=np.int32), np.asarray(columns, dtype=np.int32)
 
 
+def _slsqp_runner(
+    functions: _CollocationFunctions,
+    params: ModelParams,
+    config: SolverConfig,
+    bounds: Bounds,
+) -> Callable[[np.ndarray], OptimizeResult]:
+    """Build SLSQP callbacks and return candidates in the original NLP units."""
+    scale = None
+    solver_bounds = bounds
+    if config.scale_slsqp_variables:
+        # Each node's weight in the mean-utility objective is O(1/N).
+        # z=x/scale offsets this loss of curvature in SLSQP's initial unit metric.
+        layout = DecisionLayout(config.intervals)
+        wealth_unit = max(1.0, abs(params.initial_assets), params.initial_human_capital)
+        consumption_unit = max(
+            1.0, params.initial_human_capital, abs(params.interest_rate * params.initial_assets)
+        )
+        scale = np.sqrt(config.intervals) * layout.pack(
+            np.tile([wealth_unit, 1.0], (layout.nodes, 1)),
+            np.tile([consumption_unit, 1.0, 1.0], (layout.nodes, 1)),
+        )
+        solver_bounds = Bounds(bounds.lb / scale, bounds.ub / scale)  # pyright: ignore[reportArgumentType]
+
+    def value[T](fn: Callable[[np.ndarray], T]) -> Callable[[np.ndarray], T]:
+        if scale is None:
+            return fn
+        return lambda z: fn(z * scale)
+
+    def derivative(fn: Callable[[np.ndarray], np.ndarray]) -> Callable[[np.ndarray], np.ndarray]:
+        if scale is None:
+            return fn
+        return lambda z: fn(z * scale) * scale
+
+    constraints = [
+        {"type": kind, "fun": value(fun), "jac": derivative(jac)}
+        for kind, fun, jac in (
+            ("eq", functions.equalities, functions.equality_jacobian),
+            ("ineq", functions.training, functions.training_jacobian),
+            ("ineq", functions.path, functions.path_jacobian),
+        )
+    ]
+
+    def run(start: np.ndarray) -> OptimizeResult:
+        result = minimize(
+            value(functions.objective),
+            start if scale is None else start / scale,
+            method="SLSQP",
+            jac=derivative(functions.gradient),
+            bounds=solver_bounds,
+            constraints=constraints,
+            options={
+                "disp": config.display,
+                "ftol": config.objective_tolerance,
+                "maxiter": config.max_iterations,
+            },
+        )
+        if scale is not None:
+            result.x = result.x * scale
+            # At retirement roundoff may select an arbitrary q/h derivative.
+            # Return the exact feasible vertex for pairs within machine noise
+            # of zero. Reevaluate this actual decision before restart selection
+            # and subsequent feasibility, KKT and independent integration checks.
+            _, controls = layout.unpack(result.x)
+            time_controls = controls[:, 1:]
+            retired = np.all(np.abs(time_controls) <= 32 * np.finfo(np.float64).eps, axis=1)
+            time_controls[retired] = 0.0
+            result.fun = functions.objective(result.x)
+            result.jac = functions.gradient(result.x)
+        return result
+
+    return run
+
+
 def solve_lifecycle(
     params: ModelParams | None = None,
     config: SolverConfig | None = None,
@@ -247,6 +440,7 @@ def solve_lifecycle(
         terminal_asset_floor=config.terminal_asset_floor,
     )
     initial_decision = np.clip(initial_decision, lower, upper)
+    functions = _jax_scipy_functions(params, config)
     (
         objective_np,
         gradient_np,
@@ -256,7 +450,7 @@ def solve_lifecycle(
         training_slack_jacobian_np,
         path_slack_np,
         path_slack_jacobian_np,
-    ) = _jax_scipy_functions(params, config)
+    ) = functions
 
     sparsity_rows, sparsity_columns = _constraint_sparsity(config.intervals)
     path_rows, path_columns = _path_constraint_sparsity(config.intervals)
@@ -306,7 +500,7 @@ def solve_lifecycle(
     variable_bounds = Bounds(lower, upper)  # pyright: ignore[reportArgumentType]
 
     if config.optimizer == "ipopt":
-        constraints = [
+        constraints: Any = [
             {
                 "type": "eq",
                 "fun": constraints_np,
@@ -342,37 +536,8 @@ def solve_lifecycle(
             },
         )
     elif config.optimizer == "SLSQP":
-        constraints: Any = [
-            {
-                "type": "eq",
-                "fun": constraints_np,
-                "jac": constraint_jacobian_np,
-            },
-            {
-                "type": "ineq",
-                "fun": training_slack_np,
-                "jac": training_slack_jacobian_np,
-            },
-            {
-                "type": "ineq",
-                "fun": path_slack_np,
-                "jac": path_slack_jacobian_np,
-            },
-        ]
-        options = {
-            "disp": config.display,
-            "ftol": config.objective_tolerance,
-            "maxiter": config.max_iterations,
-        }
-        optimizer_result = minimize(
-            objective_np,
-            initial_decision,
-            method=config.optimizer,
-            jac=gradient_np,
-            bounds=variable_bounds,
-            constraints=constraints,
-            options=options,
-        )
+        run_slsqp = _slsqp_runner(functions, params, config, variable_bounds)
+        optimizer_result = run_slsqp(initial_decision)
         total_iterations = int(getattr(optimizer_result, "nit", 0))
         # SLSQP can terminate on a tiny objective change while its BFGS model
         # still gives poor stationarity at a newly active path constraint. A
@@ -380,43 +545,40 @@ def solve_lifecycle(
         for _ in range(config.slsqp_restarts):
             if not optimizer_result.success:
                 break
-            restart_result = minimize(
-                objective_np,
-                np.asarray(optimizer_result.x),
-                method=config.optimizer,
-                jac=gradient_np,
-                bounds=variable_bounds,
-                constraints=constraints,
-                options=options,
-            )
+            restart_result = run_slsqp(np.asarray(optimizer_result.x))
             total_iterations += int(getattr(restart_result, "nit", 0))
-            if (
-                restart_result.success
-                and float(restart_result.fun) <= float(optimizer_result.fun) + 1e-10
+            if not _prefer_slsqp_restart(
+                optimizer_result,
+                restart_result,
+                functions,
+                lower,
+                upper,
+                config.constraint_tolerance,
             ):
-                optimizer_result = restart_result
-            else:
                 break
+            optimizer_result = restart_result
         optimizer_result.nit = total_iterations
     else:
+        # SciPy accepts callable Jacobians. Its untyped constructor's string
+        # default alone is inferred by basedpyright.
         constraints = [
             NonlinearConstraint(
                 constraints_np,
                 lb=0.0,
                 ub=0.0,
-                jac=constraint_jacobian_np,
+                jac=constraint_jacobian_np,  # pyright: ignore[reportArgumentType]
             ),
             NonlinearConstraint(
                 training_slack_np,
                 lb=0.0,
                 ub=np.inf,
-                jac=training_slack_jacobian_np,
+                jac=training_slack_jacobian_np,  # pyright: ignore[reportArgumentType]
             ),
             NonlinearConstraint(
                 path_slack_np,
                 lb=0.0,
                 ub=np.inf,
-                jac=path_slack_jacobian_np,
+                jac=path_slack_jacobian_np,  # pyright: ignore[reportArgumentType]
             ),
         ]
         options = {
@@ -441,14 +603,7 @@ def solve_lifecycle(
     states_jax, controls_jax = layout.unpack(jnp.asarray(decision))
     states = np.asarray(states_jax)
     controls = np.asarray(controls_jax)
-    constraint_residual = constraints_np(decision)
-    minimum_training_slack = float(np.min(training_slack_np(decision)))
-    minimum_path_slack = float(np.min(path_slack_np(decision)))
-    max_constraint_violation = max(
-        float(np.max(np.abs(constraint_residual))),
-        max(0.0, -minimum_training_slack),
-        max(0.0, -minimum_path_slack),
-    )
+    max_constraint_violation = functions.max_violation(decision, lower, upper)
     optimizer_success = bool(optimizer_result.success)
     success = optimizer_success and max_constraint_violation <= config.constraint_tolerance
     utility = float(

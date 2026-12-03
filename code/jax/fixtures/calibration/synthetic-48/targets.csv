@@ -1,0 +1,4 @@
+spec_id,moment_id,role,value,se,unit,n
+bw-asec-entry1983-v1-synthetic,earnings_growth,fit,0.7130553645691233,,log_points,1
+bw-asec-entry1983-v1-synthetic,mean_hours,fit,0.5046921313327396,,time_share,1
+bw-asec-entry1983-v1-synthetic,late_mean_hours,holdout,0.2742893799183934,,time_share,1

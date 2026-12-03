@@ -47,8 +47,9 @@ def small_bellman_solution():
     return solve_bellman(params, config)
 
 
-def test_exact_transition_matches_constant_human_capital_solution() -> None:
-    params = benchmark_params()
+@pytest.mark.parametrize("adjustment", [0.0, 0.25])
+def test_exact_transition_matches_constant_human_capital_solution(adjustment) -> None:
+    params = benchmark_params(training_pay_adjustment=adjustment)
     step = 1.75
     hours = 0.6
     training_time = params.human_capital_depreciation / params.human_capital_productivity
@@ -60,7 +61,8 @@ def test_exact_transition_matches_constant_human_capital_solution() -> None:
     asset_factor = np.exp(params.interest_rate * step)
     annuity_factor = np.expm1(params.interest_rate * step) / params.interest_rate
     constant_earnings = float(
-        effective_earnings_share(jnp.asarray(hours), jnp.asarray(training_time)) * jnp.exp(state[1])
+        effective_earnings_share(jnp.asarray(hours), jnp.asarray(training_time), adjustment)
+        * jnp.exp(state[1])
     )
     expected_assets = asset_factor * state[0] + annuity_factor * (constant_earnings - consumption)
     assert float(transition[0]) == pytest.approx(float(expected_assets), rel=1e-12)

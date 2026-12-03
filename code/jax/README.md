@@ -75,10 +75,11 @@ Hermite--Simpson midpoints, preventing the cubic state interpolant from dipping
 below the boundary between two feasible nodes. The problem is nonconvex, so
 convergence to a feasible KKT point is not a proof of global optimality.
 
-The default SLSQP solve performs one warm restart. This resets SLSQP's quasi-
-Newton approximation after it discovers the active borrowing-limit arc; the
-restart is retained only when it remains successful and does not worsen the
-objective.
+SLSQP uses an objective tolerance of `1e-11` and tries one warm restart.
+Selection checks feasibility and projected KKT stationarity as well as the
+objective. At retirement the optimizer can step just outside `q <= h`.
+The collocation dynamics extend earnings by the tangent at full training
+for these trial points.
 
 A path is treated as numerically credible only when:
 
@@ -93,6 +94,73 @@ A path is treated as numerically credible only when:
 The continuous-time Pontryagin residuals reported by the diagnostics exclude
 the part of the path at or before the last contact with the borrowing limit,
 where the state-constraint multiplier changes the simple costate equations.
+
+### Consuming a checked path
+
+For the five calibration points near the benchmark, use the checked
+two-start solver on 48 Hermite–Simpson intervals. At productivity 0.209
+two paths pass the KKT and integration checks, yet give mean hours of
+0.071 and 0.498. The shorter working life gives higher lifetime utility.
+
+```python
+from blinder_weiss import benchmark_params, pilot_moments, solve_lifecycle_multistart
+
+trial = solve_lifecycle_multistart(benchmark_params(human_capital_productivity=0.209))
+best = trial.best_accepted
+if best is None:
+    raise ValueError({c.start: c.diagnostics.failed_checks for c in trial.candidates})
+moments = pilot_moments(best.path)
+```
+
+Each candidate retains its starting label, optimized path and full diagnostics.
+The default guesses invest 0% and 80% of working time in training. Selection
+maximizes lifetime utility over the accepted candidates. Additional local
+optima can exist. To continue both paths on the same mesh, pass
+`starts={c.start: c.path.decision for c in trial.candidates}` at the next
+parameter point. To refine the mesh, interpolate each decision first.
+
+The multi-start default enables SLSQP variable scaling. An explicit
+`SolverConfig` supplies all settings, including `scale_slsqp_variables`.
+For a single start with the original solver settings, use the raw path API.
+
+```python
+from blinder_weiss import SolverConfig, benchmark_params, diagnose_path, pilot_moments, solve_lifecycle
+
+path = solve_lifecycle(benchmark_params(), SolverConfig(intervals=48))
+checks = diagnose_path(path)  # Includes independent integration by default.
+if checks.accepted_success:
+    moments = pilot_moments(path)
+else:
+    raise ValueError(f"Rejected lifecycle path: {checks.failed_checks}. {path.message}")
+```
+
+`failed_checks` maps each failed check to its measured value. For example,
+at leisure weight 1.05 on 24 intervals the independently integrated assets
+fall 0.00759 below the borrowing limit. The allowed shortfall is 0.00156.
+`path.success` covers optimizer status and discrete feasibility. Passing
+`independent_integration=False` gives a discrete-only diagnosis.
+
+`earnings_growth` is the log ratio of mean labor earnings in years 20–25
+to mean earnings in years 10–15. `mean_hours` is the share of the
+time endowment worked in years 20–40. Both use exact window endpoints
+and trapezoidal integration of linearly interpolated node outputs.
+The [comparison of local solutions](SOLUTION_STRATEGY.md#comparing-local-solutions)
+reports the selected moments on 48 and 96 intervals. The preceding
+[single-start study](SOLUTION_STRATEGY.md#pilot-moment-stability) records
+the original paths and mesh differences.
+
+### Pilot identification and calibration
+
+`predict_pilot_moments(human_capital_productivity, leisure_weight)` returns the checked
+earnings-growth and paid-hours predictions for Plan 2's ASEC specification.
+The calibration runner checks `prediction.failure` before using
+`prediction.fit`. The identification study gives the reproduction
+command, supported search bounds, sensitivity matrices and the mesh-dependent
+utility crossing. See [Parameter identification](PARAMETER_IDENTIFICATION.md).
+
+`calibrate.py` generates synthetic targets, fits the two parameters and
+checks competing paths across meshes. The commands, synthetic recovery results
+and empirical ASEC fit are in [Calibration](CALIBRATION.md).
 
 ## Bellman method
 
